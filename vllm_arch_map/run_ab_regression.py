@@ -296,15 +296,13 @@ def main():
                 output_len = wl.get("output-len", 1)
 
                 ncu_cmd = [
-                    "systemd-run", "--user", "--scope", "-p", "MemoryMax=80G",
-                    "sudo", "env",
+                    "env",
                     f"HOME={str(Path.home())}",
                     f"PATH={venv}/bin:{os.environ.get('PATH', '')}",
                     f"VIRTUAL_ENV={venv}",
                     f"HF_HOME={os.environ.get('HF_HOME', str(Path.home() / '.cache/huggingface'))}",
                     f"TMPDIR={os.environ.get('TMPDIR', '/tmp')}",
                     f"LD_LIBRARY_PATH={os.environ.get('LD_LIBRARY_PATH', '')}",
-                    f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '3')}",
                     ncu_path,
                     "--profile-from-start", "0",
                     "--target-processes", "application-only",
