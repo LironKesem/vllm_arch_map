@@ -1,0 +1,49 @@
+# Multi-stage: grab Nsight Compute (ncu) and Nsight Systems (nsys) from CUDA 13.3.1
+FROM nvcr.io/nvidia/cuda:13.3.1-devel-ubuntu24.04 AS cuda-tools
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+       cuda-nsight-systems-13-3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Base: official vLLM image with working CUDA, PyTorch, and compiled vllm._C
+FROM vllm/vllm-openai:latest
+
+ARG VLLM_ARCH_MAP_REPO=https://github.com/redhat-et/vllm_arch_map.git
+
+USER root
+
+# 1. Copy Nsight tools and link their official CLI wrappers
+COPY --from=cuda-tools /opt/nvidia/ /opt/nvidia/
+RUN NCU_BIN=$(find /opt/nvidia/nsight-compute -maxdepth 2 -name "ncu" -type f | head -n 1) \
+    && NSYS_BIN=$(find /opt/nvidia/nsight-systems* -maxdepth 3 -name "nsys" -type f | head -n 1) \
+    && [ -n "$NCU_BIN" ] && ln -sf "$NCU_BIN" /usr/local/bin/ncu \
+    && [ -n "$NSYS_BIN" ] && ln -sf "$NSYS_BIN" /usr/local/bin/nsys
+
+# 2. Install git if missing and clone vllm_arch_map
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone "${VLLM_ARCH_MAP_REPO}" /opt/vllm_arch_map
+
+# 3. OpenShift-compatible permissions (UID 10001, GID 0)
+RUN mkdir -p /work/.cache /work/.config \
+    && chown -R 10001:0 /work /opt/vllm_arch_map \
+    && chmod -R g=u /work /opt/vllm_arch_map
+
+ENV HOME=/work \
+    PYTHONPATH="/usr/local/bin/python3" \
+    VLLM_PYTHON_BIN="/usr/bin/python3" \
+    MODEL_ARCH_MAP_SCRIPT="/opt/vllm_arch_map/vllm_arch_map/run_ab_regression.py" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+
+COPY api.py /opt/arch-map-api/api.py
+RUN chmod +x /opt/arch-map-api/api.py \
+    && mkdir -p /work/out /work/.cache/huggingface /work/.cache/flashinfer /work/.cache/triton /opt/arch-map-api \
+    && chown -R 10001:0 /work /opt/arch-map-api /opt/vllm_arch_map \
+    && chmod -R g=u /work /opt/arch-map-api /opt/vllm_arch_map
+WORKDIR /work
+USER 10001
+ENTRYPOINT ["/opt/arch-map-api/api.py"]
