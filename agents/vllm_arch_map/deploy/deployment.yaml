@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arch-map-api
+  namespace: kernel-smith
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: arch-map-api}
+  template:
+    metadata:
+      labels: {app: arch-map-api}
+    spec:
+      securityContext:
+        runAsNonRoot: false
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: api
+          image: arch-map-api:latest
+          imagePullPolicy: Always
+          ports: [{name: http, containerPort: 8080}]
+          envFrom:
+            - configMapRef: {name: arch-map-config}
+          readinessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 5}
+          livenessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 20}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "8", memory: 64Gi, nvidia.com/gpu: "1"}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]
+              add: [SYS_ADMIN]
+          volumeMounts:
+            - {name: out, mountPath: /work/out}
+            - {name: tmp, mountPath: /tmp}
+            - {name: dshm, mountPath: /dev/shm}
+            - name: ab-config
+              mountPath: /opt/arch-map-api/ab_config.json
+              subPath: ab_config.json
+              readOnly: true
+      volumes:
+        - name: out
+          emptyDir: {sizeLimit: 40Gi}
+        - name: tmp
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+        - name: ab-config
+          configMap: {name: arch-map-ab-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arch-map-api
+  namespace: kernel-smith
+spec:
+  selector: {app: arch-map-api}
+  ports: [{name: http, port: 8080, targetPort: http}]

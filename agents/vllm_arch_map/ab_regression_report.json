@@ -1,0 +1,335 @@
+{
+  "label_a": "cutlass",
+  "label_b": "b12x",
+  "workloads": {
+    "prefill": {
+      "total_ms_a": 1035.72,
+      "total_ms_b": 678.85,
+      "regressions": [
+        {
+          "kernel": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12x_moe_dynamicg...",
+          "kernel_full": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12x_moe_dynamicgenericMoEDynamicKernel_object_at__tensorptrbf16gmemalign16o204820481_tensorptri32gmemo1_tensorptrf32gmemo1_ten_0",
+          "ms_a": 0.0,
+          "ms_b": 237.34,
+          "delta_ms": 237.34,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xD...",
+          "kernel_full": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc11638401_TVLayoutDst11638401_Valuetypef4E2M1FN_tensor00o_0",
+          "ms_a": 0.0,
+          "ms_b": 44.72,
+          "delta_ms": 44.72,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "at::native::vectorized_elementwise_kernel<\u2026>, std::array<\u2026>, (bool)0>(int, T2...",
+          "kernel_full": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<unsigned char>, std::array<char *, (unsigned long)1>, (bool)0>(int, T2, T3)",
+          "ms_a": 2.86,
+          "ms_b": 36.61,
+          "delta_ms": 33.75,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "vllm::rms_norm_kernel<\u2026>(T1 *, const T1 *, long, long, long, long, long, cons...",
+          "kernel_full": "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)3, (bool)1>(T1 *, const T1 *, long, long, long, long, long, const T1 *, long, float, int, int)",
+          "ms_a": 0.0,
+          "ms_b": 29.83,
+          "delta_ms": 29.83,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "std::enable_if<\u2026>(int)0&&vllm::_typeConvert<\u2026>::exists, void>::type vllm::fus...",
+          "kernel_full": "std::enable_if<T2>(int)0&&vllm::_typeConvert<T1>::exists, void>::type vllm::fused_add_rms_norm_kernel<c10::BFloat16, (int)8, (bool)1>(T1 *, long, T1 *, const T1 *, float, int, int, long)",
+          "ms_a": 0.0,
+          "ms_b": 14.09,
+          "delta_ms": 14.09,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "vllm::rotary_embedding_kernel<\u2026>(const long *, T1 *, T1 *, const T2 *, int, l...",
+          "kernel_full": "void vllm::rotary_embedding_kernel<c10::BFloat16, c10::BFloat16, (bool)1>(const long *, T1 *, T1 *, const T2 *, int, long, long, long, int, int, int, long, bool)",
+          "ms_a": 0.0,
+          "ms_b": 11.12,
+          "delta_ms": 11.12,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "at::native::elementwise_kernel<\u2026>>>(at::TensorIteratorBase &, const T1 &)::[l...",
+          "kernel_full": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+          "ms_a": 0.01,
+          "ms_b": 7.34,
+          "delta_ms": 7.33,
+          "parent_op_a": "aten::einsum",
+          "parent_op_b": "aten::einsum",
+          "category": "SHARED",
+          "dispatch": [
+            {
+              "op": "aten::unsqueeze",
+              "dur_us": 32.5,
+              "args": [
+                {
+                  "name": "in0",
+                  "shape": [],
+                  "dtype": "float"
+                },
+                {
+                  "name": "in1",
+                  "shape": [],
+                  "dtype": "Scalar"
+                }
+              ]
+            },
+            {
+              "op": "aten::permute",
+              "dur_us": 12.3
+            },
+            {
+              "op": "aten::unsqueeze",
+              "dur_us": 1.8,
+              "args": [
+                {
+                  "name": "in0",
+                  "shape": [],
+                  "dtype": "float"
+                },
+                {
+                  "name": "in1",
+                  "shape": [],
+                  "dtype": "Scalar"
+                }
+              ]
+            },
+            {
+              "op": "aten::permute",
+              "dur_us": 1.6
+            },
+            {
+              "op": "aten::mul",
+              "dur_us": 59.4,
+              "kernel": "at::native::elementwise_kernel<\u2026>>>(at::TensorIteratorBas..."
+            }
+          ]
+        },
+        {
+          "kernel": "at::native::unrolled_elementwise_kernel<\u2026>, (int)4, TrivialOffsetCalculator<\u2026...",
+          "kernel_full": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+          "ms_a": 2.35,
+          "ms_b": 8.88,
+          "delta_ms": 6.53,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_static_ke...",
+          "kernel_full": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_static_kernelMoEStaticKernel_object_at__tensorptrbf16gmemalign16o204820481_tensorptri32gmemo1_tensorptrf32gmemo1_tensor_0",
+          "ms_a": 0.0,
+          "ms_b": 6.46,
+          "delta_ms": 6.46,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_ker...",
+          "kernel_full": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_kernelMoEMicroKernel_object_at__tensorptrbf16gmemalign16o2204820481_tensorptri32gmemo161_tensorptrf32gmemo161_ten_0",
+          "ms_a": 0.0,
+          "ms_b": 5.97,
+          "delta_ms": 5.97,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xD...",
+          "kernel_full": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc1819201_TVLayoutDst1819201_Valuetypef4E2M1FN_tensor00odi_0",
+          "ms_a": 0.0,
+          "ms_b": 5.86,
+          "delta_ms": 5.86,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "at::native::vectorized_elementwise_kernel<\u2026>, std::array<\u2026>, (bool)0>(int, T2...",
+          "kernel_full": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::ConvertToFloat8E4M3fnOp<float>, std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)",
+          "ms_a": 0.0,
+          "ms_b": 2.85,
+          "delta_ms": 2.85,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "_penalties_kernel",
+          "kernel_full": "_penalties_kernel",
+          "ms_a": 3.81,
+          "ms_b": 6.33,
+          "delta_ms": 2.52,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "_min_p_kernel",
+          "kernel_full": "_min_p_kernel",
+          "ms_a": 4.0,
+          "ms_b": 6.52,
+          "delta_ms": 2.52,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "_temperature_kernel",
+          "kernel_full": "_temperature_kernel",
+          "ms_a": 2.58,
+          "ms_b": 4.29,
+          "delta_ms": 1.71,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "_topk_topp_kernel",
+          "kernel_full": "_topk_topp_kernel",
+          "ms_a": 0.0,
+          "ms_b": 1.59,
+          "delta_ms": 1.59,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "cutlass::Kernel2<\u2026>(T1::Params)",
+          "kernel_full": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_tn_align8>(T1::Params)",
+          "ms_a": 21.15,
+          "ms_b": 22.71,
+          "delta_ms": 1.56,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_ker...",
+          "kernel_full": "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_kernelMoEMicroKernel_object_at__tensorptrbf16gmemalign16o1204820481_tensorptri32gmemo81_tensorptrf32gmemo81_tenso_0",
+          "ms_a": 0.0,
+          "ms_b": 1.51,
+          "delta_ms": 1.51,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "KN-B"
+        },
+        {
+          "kernel": "at::native::mbtopk::gatherTopK<\u2026>(at::cuda::detail::TensorInfo<\u2026>, T2, T2, bo...",
+          "kernel_full": "void at::native::mbtopk::gatherTopK<c10::BFloat16, unsigned int, (int)2>(at::cuda::detail::TensorInfo<const T1, T2>, T2, T2, bool, unsigned int, T2, at::cuda::detail::TensorInfo<T1, T2>, T2, at::cuda::detail::TensorInfo<long, T2>, T2, unsigned int, unsigned int, T1 *, unsigned int *, unsigned int *, unsigned int)",
+          "ms_a": 5.14,
+          "ms_b": 6.5,
+          "delta_ms": 1.36,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        },
+        {
+          "kernel": "at::native::mbtopk::computeBlockDigitCounts<\u2026>(at::cuda::detail::TensorInfo<\u2026...",
+          "kernel_full": "void at::native::mbtopk::computeBlockDigitCounts<c10::BFloat16, unsigned int, unsigned int, (int)2>(at::cuda::detail::TensorInfo<const T1, T2>, unsigned int, unsigned int *, unsigned int, T2, int, int, unsigned int, T3, T3 *, short *)",
+          "ms_a": 7.38,
+          "ms_b": 8.47,
+          "delta_ms": 1.09,
+          "parent_op_a": null,
+          "parent_op_b": null,
+          "category": "SHARED"
+        }
+      ]
+    }
+  },
+  "ncu_kernels": [
+    "_topk_topp_kernel",
+    "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12x_moe_dynamicgenericMoEDynamicKernel_object_at__tensorptrbf16gmemalign16o204820481_tensorptri32gmemo1_tensorptrf32gmemo1_ten_0",
+    "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_kernelMoEMicroKernel_object_at__tensorptrbf16gmemalign16o1204820481_tensorptri32gmemo81_tensorptrf32gmemo81_tenso_0",
+    "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_micro_kernelMoEMicroKernel_object_at__tensorptrbf16gmemalign16o2204820481_tensorptri32gmemo161_tensorptrf32gmemo161_ten_0",
+    "kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_static_kernelMoEStaticKernel_object_at__tensorptrbf16gmemalign16o204820481_tensorptri32gmemo1_tensorptrf32gmemo1_tensor_0",
+    "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc11638401_TVLayoutDst11638401_Valuetypef4E2M1FN_tensor00o_0",
+    "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc1819201_TVLayoutDst1819201_Valuetypef4E2M1FN_tensor00odi_0",
+    "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)3, (bool)1>(T1 *, const T1 *, long, long, long, long, long, const T1 *, long, float, int, int)",
+    "void vllm::rotary_embedding_kernel<c10::BFloat16, c10::BFloat16, (bool)1>(const long *, T1 *, T1 *, const T2 *, int, long, long, long, int, int, int, long, bool)"
+  ],
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "compute_cap": "12.0",
+    "memory_mb": 97311,
+    "sm_count": 188
+  },
+  "legend": {
+    "FW": "Framework issue \u2014 B has extra ops in its dispatch path that A doesn't. Fix the dispatch path.",
+    "KN-B": "B-specific kernel \u2014 different kernel than A for the same op. NCU target for kernel optimization.",
+    "SHARED": "Same kernel in both backends. Regression is not caused by the backend change."
+  },
+  "ncu_csv": {
+    "prefill": "/work/out/ab_20261202_162425_2a2626/ncu_b12x_prefill.csv"
+  },
+  "ncu_metrics": {
+    "prefill/void vllm::rms_norm_kernel<c10::BFloat16, 8, 2, 1>(T1 *, const T1 *, long, long,": {
+      "duration_ns": 3.58,
+      "l1_throughput_pct": 6.3,
+      "compute_throughput_pct": 4.2,
+      "achieved_occupancy_pct": 16.19,
+      "bottleneck": "latency"
+    },
+    "prefill/kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm120_b12xDens": {
+      "duration_ns": 11.97,
+      "l1_throughput_pct": 59.26,
+      "compute_throughput_pct": 9.94,
+      "achieved_occupancy_pct": 18.16,
+      "bottleneck": "latency"
+    },
+    "prefill/void vllm::rms_norm_kernel<c10::BFloat16, 8, 3, 1>(T1 *, const T1 *, long, long,": {
+      "duration_ns": 3.46,
+      "l1_throughput_pct": 2.94,
+      "compute_throughput_pct": 3.18,
+      "achieved_occupancy_pct": 6.07,
+      "bottleneck": "latency"
+    },
+    "prefill/void vllm::rotary_embedding_kernel<c10::BFloat16, c10::BFloat16, 1>(const long *": {
+      "duration_ns": 4.9,
+      "l1_throughput_pct": 12.34,
+      "compute_throughput_pct": 7.92,
+      "achieved_occupancy_pct": 32.44,
+      "bottleneck": "latency"
+    },
+    "prefill/std::enable_if<T2>0&&vllm::_typeConvert<T1>::exists, void>::type vllm::fused_add": {
+      "duration_ns": 3.84,
+      "l1_throughput_pct": 13.55,
+      "compute_throughput_pct": 6.79,
+      "achieved_occupancy_pct": 60.04,
+      "bottleneck": "latency"
+    },
+    "prefill/kernel_cutlass_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_static_kerne": {
+      "duration_ns": 180.0,
+      "l1_throughput_pct": 20.49,
+      "compute_throughput_pct": 8.23,
+      "achieved_occupancy_pct": 11.73,
+      "bottleneck": "latency"
+    },
+    "prefill/kernel_cutlass_finalize_kernel_flashinferfused_moecute_dslblackwell_sm12xmoe_sta": {
+      "duration_ns": 11.42,
+      "l1_throughput_pct": 14.6,
+      "compute_throughput_pct": 3.24,
+      "achieved_occupancy_pct": 15.78,
+      "bottleneck": "latency"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: arch-map-config
+  namespace: kernel-smith
+data:
+  API_IMAGE: quay.io/kernel-smith/arch-map-api:latest
+  VLLM_PYTHON_BIN: /usr/local/bin/python3
+  ARCH_MAP_DIR: /opt/vllm_arch_map
+  MODEL_ARCH_MAP_SCRIPT: /opt/vllm_arch_map/vllm_arch_map/run_ab_regression.py
+  OUTPUT_DIR: /work/out
+  AB_CONFIG: /opt/arch-map-api/ab_config.json
+  RUN_TIMEOUT_SECONDS: "7200"

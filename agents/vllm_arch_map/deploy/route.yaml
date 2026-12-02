@@ -1,0 +1,11 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: arch-map-api
+  namespace: kernel-smith
+spec:
+  to:
+    kind: Service
+    name: arch-map-api
+  port:
+    targetPort: http
