@@ -1,43 +1,55 @@
 #!/usr/bin/env python3
-"""A/B Regression Pipeline: nsys → dispatch chains → classify → NCU → report.
+"""A/B Regression Pipeline: nsys → classify → profile → enrich → NCU → report.
 
 Steps:
   1. A/B benchmark metrics       (ab_bench.py → TTFT, TPOT, throughput)
   2. A/B nsys profiling          (ab_nsys.py)
-  3. Extract dispatch chains     (extract_dispatch_chain.py)
-  4. Profile B for shapes        (profile_serve.py + profiler_to_diagram.py)
-  5. Classify regressions        (ab_regression.py)
-  6. NCU on B-specific kernels   (ncu_profile.py, requires sudo)
+  3. Classify regressions        (ab_regression.py)
+  4. Profile B for dispatch      (profile_serve.py + profiler_to_diagram.py → model_execution.json)
+  5. Enrich report               (match kernels, extract dispatch chains, propagate strides)
+  6. NCU on regression kernels   (ncu_profile.py, requires sudo)
 
 Usage:
   python run_ab_regression.py --config ab_config.json -o traces/ab/
 
-python run_ab_regression.py \
-    --model nvidia/Qwen3-30B-A3B-NVFP4 \
-    --config-a "cutlass: --linear-backend cutlass" \
-    --config-b "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x --enforce-eager" \
-    --common-flags "--trust-remote-code --gpu-memory-utilization 0.8" \
-    --workload "prefill:1024,1,50" "decode:16,256,50" \
-    --ncu \
-    -o traces/ab/
+  python run_ab_regression.py \
+      --model nvidia/Qwen3-30B-A3B-NVFP4 \
+      --config-a "cutlass: --linear-backend cutlass" \
+      --config-b "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x --enforce-eager" \
+      --common-flags "--trust-remote-code --gpu-memory-utilization 0.8" \
+      --workload "prefill:1024,1,50" "decode:16,256,50" \
+      --ncu \
+      -o traces/ab/
 """
 import argparse
+import csv
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-import os
 
-import csv
 
 NCU_METRICS = {
     "sm__throughput.avg.pct_of_peak_sustained_elapsed": "compute_throughput_pct",
     "dram__throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
+    "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
     "sm__warps_active.avg.pct_of_peak_sustained_active": "achieved_occupancy_pct",
     "gpu__time_duration.sum": "duration_ns",
     "l1tex__throughput.avg.pct_of_peak_sustained_active": "l1_throughput_pct",
+}
+
+VIEW_OPS = {"aten::transpose", "aten::t", "aten::permute", "aten::as_strided"}
+COPY_OPS = {"aten::contiguous", "aten::copy_", "aten::clone"}
+CAST_OPS = {"aten::to", "aten::_to_copy"}
+
+ACTION_TARGET = {
+    "optimize": "optimizer",
+    "fuse": "kernel_gen",
+    "change_signature": "kernel_gen",
+    "fix_dispatch": "integration",
 }
 
 
@@ -75,6 +87,386 @@ def parse_ncu_csv(csv_path):
             metrics["bottleneck"] = "compute"
     return kernels
 
+
+def _ncu_base(name):
+    """Strip void prefix, template args, and CuTe-DSL shape suffixes."""
+    s = re.sub(r'^void\s+', '', name)
+    idx = s.find('<')
+    if idx > 0:
+        s = s[:idx]
+    idx = s.find('(')
+    if idx > 0:
+        s = s[:idx]
+    idx = s.find('_object_at__')
+    if idx > 0:
+        s = s[:idx]
+    return s.strip()
+
+
+# ── Stride propagation ───────────────────────────────────────────
+
+def _propagate_stride(shape, stride, op_name, op_dims=None):
+    """Compute new (shape, stride) after a layout op.
+
+    Returns (new_shape, new_stride) or None if op semantics unknown.
+    """
+    if op_name in ("aten::t",):
+        if len(shape) == 2:
+            return [shape[1], shape[0]], [stride[1], stride[0]]
+    elif op_name in ("aten::transpose",):
+        if op_dims and len(op_dims) >= 2 and len(shape) >= 2:
+            d0, d1 = op_dims[0], op_dims[1]
+            if isinstance(d0, list):
+                d0 = d0[0] if d0 else 0
+            if isinstance(d1, list):
+                d1 = d1[0] if d1 else 1
+            if isinstance(d0, int) and isinstance(d1, int):
+                new_shape = list(shape)
+                new_stride = list(stride)
+                new_shape[d0], new_shape[d1] = new_shape[d1], new_shape[d0]
+                new_stride[d0], new_stride[d1] = new_stride[d1], new_stride[d0]
+                return new_shape, new_stride
+        if len(shape) == 2:
+            return [shape[1], shape[0]], [stride[1], stride[0]]
+    elif op_name in ("aten::permute",):
+        if op_dims and len(op_dims) >= 1:
+            perm = op_dims[0] if isinstance(op_dims[0], list) else op_dims
+            if isinstance(perm, list) and len(perm) == len(shape):
+                new_shape = [shape[p] for p in perm]
+                new_stride = [stride[p] for p in perm]
+                return new_shape, new_stride
+    elif op_name in ("aten::contiguous", "aten::clone"):
+        s = 1
+        new_stride = []
+        for dim in reversed(shape):
+            new_stride.insert(0, s)
+            s *= dim
+        return list(shape), new_stride
+    elif op_name in ("aten::copy_",):
+        return list(shape), list(stride)
+    return None
+
+
+def _is_contiguous(shape, stride):
+    if not shape or not stride or len(shape) != len(stride):
+        return True
+    expected = []
+    s = 1
+    for dim in reversed(shape):
+        expected.insert(0, s)
+        s *= dim
+    return stride == expected
+
+
+def _extract_op_dims(op_entry):
+    """Extract dimension arguments from an op's args/dims field."""
+    args = op_entry.get("args", [])
+    if isinstance(args, list):
+        dims = []
+        for a in args:
+            if isinstance(a, dict) and "shape" in a:
+                dims.append(a["shape"])
+            elif isinstance(a, (int, float)):
+                dims.append(a)
+        return dims if dims else None
+    return None
+
+
+def build_signature_analysis(dispatch_chain, input_strides, input_shapes):
+    """Analyze dispatch chain for layout ops and build stride flow.
+
+    Returns (flow, eliminates, recommendation) or (None, None, None).
+    """
+    if not dispatch_chain or not input_strides or not input_shapes:
+        return None, None, None
+
+    shape = list(input_shapes[0]) if isinstance(input_shapes[0], list) else list(input_shapes)
+    stride = list(input_strides[0]) if isinstance(input_strides[0], list) else list(input_strides)
+
+    if not shape or not stride or len(shape) != len(stride):
+        return None, None, None
+
+    flow = [{"note": "input arrives", "shape": list(shape), "stride": list(stride)}]
+    eliminates = []
+    has_layout_ops = False
+
+    for step in dispatch_chain:
+        op = step.get("op", "")
+        if op not in VIEW_OPS and op not in COPY_OPS:
+            continue
+
+        has_layout_ops = True
+        op_dims = None
+        step_args = step.get("args", step.get("shapes"))
+        if isinstance(step_args, list) and len(step_args) >= 2:
+            dims_candidates = [a for a in step_args if isinstance(a, (int, list))]
+            if dims_candidates:
+                op_dims = dims_candidates
+
+        result = _propagate_stride(shape, stride, op, op_dims)
+        if result:
+            shape, stride = result
+
+        entry = {"op": op, "shape": list(shape), "stride": list(stride), "dur_us": step.get("dur_us", 0)}
+        if op in VIEW_OPS:
+            entry["cut"] = True
+            eliminates.append(op)
+        elif op in COPY_OPS:
+            entry["cut"] = "if_kernel_handles_non_contiguous"
+            eliminates.append(op)
+        flow.append(entry)
+
+    if not has_layout_ops:
+        return None, None, None
+
+    flow.append({"note": "kernel gets", "shape": list(shape), "stride": list(stride)})
+
+    input_shape = flow[0]["shape"]
+    input_stride = flow[0]["stride"]
+    recommendation = (
+        f"Change kernel to accept shape {input_shape} stride {tuple(input_stride)}. "
+        f"Eliminates {', '.join(eliminates)}."
+    )
+
+    return flow, eliminates, recommendation
+
+
+# ── Model execution enrichment ───────────────────────────────────
+
+def _walk_ops(node, path=""):
+    """Walk module_tree and yield (module_path, op) for ops with GPU kernels."""
+    cls = node.get("class", "")
+    inst = node.get("instance", 0)
+    if path:
+        node_path = f"{path}.{cls}" if inst == 0 else f"{path}.{cls}_{inst}"
+    else:
+        node_path = cls
+
+    for op in node.get("ops", []):
+        if op.get("gpu") or op.get("gpu_full"):
+            yield node_path, op
+        for sub in op.get("sub_ops", []):
+            if sub.get("gpu_display") or sub.get("gpu_full"):
+                yield node_path, sub
+
+    for child in node.get("children", []):
+        if child.get("layers"):
+            for layer in child["layers"]:
+                yield from _walk_ops(layer, node_path)
+        else:
+            yield from _walk_ops(child, node_path)
+
+
+def build_kernel_lookup(model_exec_path):
+    """Build GPU kernel base name → {module, parent_op, dispatch_chain} from model_execution.json."""
+    if not model_exec_path or not Path(model_exec_path).exists():
+        return {}
+
+    with open(model_exec_path) as f:
+        data = json.load(f)
+
+    tree = data.get("module_tree") or data.get("merged_tree")
+    if not tree:
+        return {}
+
+    lookup = {}
+    for mod_path, op in _walk_ops(tree):
+        gpu_name = op.get("gpu_full", op.get("gpu", op.get("gpu_display", "")))
+        if not gpu_name:
+            continue
+        base = _ncu_base(gpu_name)
+        if base in lookup:
+            continue
+
+        entry = {
+            "module": mod_path,
+            "parent_op": op.get("op", ""),
+            "gpu_kernel": gpu_name,
+        }
+
+        # Extract shapes from op args
+        if op.get("args"):
+            entry["shapes"] = [a.get("shape") for a in op["args"] if isinstance(a, dict) and "shape" in a]
+            entry["dtypes"] = [a.get("dtype", "") for a in op["args"] if isinstance(a, dict)]
+
+        # Build dispatch chain from sub_ops
+        if op.get("sub_ops"):
+            chain = []
+            for sub in op["sub_ops"]:
+                step = {"op": sub.get("op", ""), "dur_us": sub.get("dur_us", 0)}
+                if sub.get("dims"):
+                    step["dims"] = sub["dims"]
+                chain.append(step)
+            entry["dispatch_chain"] = chain
+
+        lookup[base] = entry
+    return lookup
+
+
+def enrich_report(report, model_exec_path, recorder_path=None):
+    """Enrich regression report with data from model_execution.json."""
+    lookup = build_kernel_lookup(model_exec_path)
+    if not lookup:
+        return 0
+
+    # Load recorder strides if available
+    recorder_strides = {}
+    if recorder_path and Path(recorder_path).exists():
+        with open(recorder_path) as f:
+            recorder = json.load(f)
+        for inv in (recorder if isinstance(recorder, list) else recorder.get("events", recorder.get("invocations", []))):
+            mod = inv.get("module", "")
+            inputs = inv.get("inputs", [])
+            if isinstance(inputs, dict):
+                inputs = [inputs]
+            strides = []
+            shapes = []
+            for inp in (inputs if isinstance(inputs, list) else []):
+                if isinstance(inp, dict) and "stride" in inp:
+                    strides.append(inp["stride"])
+                    shapes.append(inp.get("shape", []))
+                elif isinstance(inp, list):
+                    for sub in inp:
+                        if isinstance(sub, dict) and "stride" in sub:
+                            strides.append(sub["stride"])
+                            shapes.append(sub.get("shape", []))
+            if strides:
+                recorder_strides[mod] = {"strides": strides, "shapes": shapes}
+
+    matched = 0
+    for wdata in report.get("workloads", {}).values():
+        for reg in wdata.get("regressions", []):
+            kfull = reg.get("kernel_full", "")
+            kbase = _ncu_base(kfull)
+
+            # Find in lookup by exact match or prefix match
+            info = lookup.get(kbase)
+            if not info:
+                for lbase, linfo in lookup.items():
+                    if kbase.startswith(lbase) or lbase.startswith(kbase):
+                        info = linfo
+                        break
+            if not info:
+                continue
+
+            matched += 1
+            if info.get("parent_op"):
+                reg["parent_op_b"] = info["parent_op"]
+            if info.get("module"):
+                reg["module"] = info["module"]
+            if info.get("dispatch_chain"):
+                reg["dispatch"] = info["dispatch_chain"]
+            if info.get("shapes"):
+                reg["shapes"] = info["shapes"]
+            if info.get("dtypes"):
+                reg["dtypes"] = info["dtypes"]
+
+            # Detect layout ops in dispatch chain → change_signature
+            if info.get("dispatch_chain"):
+                layout_ops = [s["op"] for s in info["dispatch_chain"]
+                              if s.get("op") in VIEW_OPS | COPY_OPS]
+                if layout_ops:
+                    reg["layout_ops"] = sorted(set(layout_ops))
+                    reg["layout_cost_us"] = round(sum(
+                        s.get("dur_us", 0) for s in info["dispatch_chain"]
+                        if s.get("op") in VIEW_OPS | COPY_OPS
+                    ), 1)
+                    reg["action"] = "change_signature"
+            # TODO: recorder.json has full stride/shape data for every module,
+            # but uses PyTorch paths (model.layers.0.mlp) while model_execution.json
+            # uses class paths (Qwen3MoeForCausalLM...MoERunner).
+            # Just need a module name bridge to connect them → enables stride_flow.
+            mod = info.get("module", "")
+            rec = recorder_strides.get(mod)
+            if rec and info.get("dispatch_chain"):
+                reg["strides"] = rec["strides"]
+                reg["contiguous"] = [_is_contiguous(s, st)
+                                     for s, st in zip(rec["shapes"], rec["strides"])]
+
+                flow, eliminates, recommendation = build_signature_analysis(
+                    info["dispatch_chain"], rec["strides"], rec["shapes"])
+                if flow:
+                    reg["stride_flow"] = flow
+                    reg["layout_ops_to_eliminate"] = eliminates
+                    reg["recommendation"] = recommendation
+
+    return matched
+
+
+def _ncu_recommendation(metrics):
+    """Generate specific optimization recommendation from NCU metrics."""
+    bn = metrics.get("bottleneck", "")
+    compute = metrics.get("compute_throughput_pct", 0)
+    memory = metrics.get("memory_throughput_pct", 0)
+    occupancy = metrics.get("achieved_occupancy_pct", 0)
+    l1 = metrics.get("l1_throughput_pct", 0)
+    dur_ns = metrics.get("duration_ns", 0)
+
+    lines = []
+
+    if bn == "latency":
+        lines.append(f"Latency-bound: compute={compute}%, memory={memory}%, occupancy={occupancy}%.")
+        if dur_ns < 10_000:
+            lines.append("Tiny kernel — fuse with neighboring ops.")
+        else:
+            lines.append("Kernel not saturating GPU — batch more work or fuse.")
+
+    elif bn == "memory":
+        lines.append(f"Memory-bound at {memory}% DRAM throughput.")
+        if memory > 70:
+            lines.append("Near peak bandwidth — reduce memory traffic (algorithmic change).")
+        elif memory < 30:
+            lines.append("Low bandwidth utilization — check coalescing and alignment.")
+
+        if l1 > 50:
+            lines.append(f"L1 at {l1}% — data is L1-cached, optimize for cache reuse.")
+        elif l1 < 10:
+            lines.append(f"L1 at {l1}% — poor cache hit rate, improve spatial locality or use shared memory.")
+
+        if occupancy < 25:
+            lines.append(f"Occupancy {occupancy}% — register pressure or small block size limits memory latency hiding.")
+
+    elif bn == "compute":
+        lines.append(f"Compute-bound at {compute}% throughput.")
+        if compute > 70:
+            lines.append("Near peak compute — needs algorithmic change to reduce ops.")
+        elif compute < 50:
+            lines.append("Not fully utilizing compute — check warp divergence or instruction mix.")
+
+        if occupancy < 25:
+            lines.append(f"Occupancy {occupancy}% — reduce register usage or increase block size.")
+
+    return " ".join(lines)
+
+
+ACTION_SUGGESTION = {
+    "optimize": "Optimize kernel using NCU roofline — see recommendation.",
+    "fuse": "Fuse with neighboring ops to amortize launch overhead.",
+    "change_signature": "Accept original input layout to eliminate dispatch ops.",
+    "fix_dispatch": "Simplify dispatch chain — remove unnecessary copies/casts.",
+    "pending": "Run NCU to determine bottleneck.",
+    "skip_ncu": "Shared regression — not an NCU target.",
+}
+
+
+def assign_targets(report):
+    """Add target agent and suggestion to each regression entry."""
+    report["targets"] = {
+        "optimizer": "Roofline analysis, memory/compute optimization, occupancy tuning.",
+        "kernel_gen": "Generate optimized kernel: fused ops, changed signature, custom CUDA.",
+        "integration": "Fix dispatch chain: routing, casting, unnecessary copies.",
+    }
+    for wdata in report.get("workloads", {}).values():
+        for reg in wdata.get("regressions", []):
+            action = reg.get("action", "")
+            target = ACTION_TARGET.get(action)
+            if target:
+                reg["target"] = target
+            suggestion = ACTION_SUGGESTION.get(action)
+            if suggestion:
+                reg["suggestion"] = suggestion
+
+
 def run(cmd, desc):
     print(f"\n{'='*60}\n  {desc}\n{'='*60}")
     print(f"  $ {' '.join(cmd[:8])}{'...' if len(cmd) > 8 else ''}")
@@ -83,6 +475,7 @@ def run(cmd, desc):
         print(f"  FAILED (rc={result.returncode})")
         return False
     return True
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
@@ -95,7 +488,7 @@ def main():
     parser.add_argument("--workload", type=str, nargs="+", default=None)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--top", type=int, default=20)
-    parser.add_argument("--ncu", action="store_true", help="Run NCU on B-specific kernels")
+    parser.add_argument("--ncu", action="store_true", help="Run NCU on regression kernels")
     parser.add_argument("-o", "--output-dir", type=str, default="traces/ab")
     args = parser.parse_args()
 
@@ -110,7 +503,6 @@ def main():
 
     # Build shared flags for ab_bench / ab_nsys (same args)
     shared_cmd = ["-o", str(output_dir), "--port", str(args.port)]
-    
     if args.config:
         shared_cmd += ["--config", args.config]
     else:
@@ -131,15 +523,8 @@ def main():
     if not run(nsys_cmd, "Step 2: A/B nsys profiling"):
         sys.exit(1)
 
-    # Step 3: Extract dispatch chains
+    # Read labels and config from ab_nsys output
     nsys_dir = output_dir / "nsys"
-    for sqlite in sorted(nsys_dir.glob("*.sqlite")):
-        name = sqlite.stem
-        out_json = output_dir / f"dispatch_chain_{name}.json"
-        run([py, str(script_dir / "extract_dispatch_chain.py"), str(sqlite), "-o", str(out_json)],
-            f"Step 3: Extract dispatch chain → {name}")
-
-    # Read labels from ab_nsys output
     ab_nsys_path = output_dir / "ab_nsys.json"
     if ab_nsys_path.exists():
         with open(ab_nsys_path) as f:
@@ -150,9 +535,6 @@ def main():
         ab_meta = {}
         label_a, label_b = "A", "B"
 
-    # Step 4: Profile backend B for shapes
-    profile_b_dir = output_dir / "profile_b"
-    shapes_path = profile_b_dir / "per_request_profiles.json"
     if args.config:
         with open(args.config) as f:
             cfg = json.load(f)
@@ -166,11 +548,42 @@ def main():
         config_b_flags = {}
         common_flags_dict = {}
 
+    # Build backend B flags (used by profile and NCU steps)
+    b_flags = []
+    if args.config:
+        for k, v in {**common_flags_dict, **config_b_flags}.items():
+            flag = f"--{k}" if not k.startswith("--") else k
+            if isinstance(v, bool) and v:
+                b_flags.append(flag)
+            elif not isinstance(v, bool):
+                b_flags.extend([flag, str(v)])
+    elif args.config_b:
+        import shlex
+        parts = args.config_b.split(":", 1)
+        if len(parts) == 2:
+            b_flags = shlex.split(parts[1].strip())
+        if args.common_flags:
+            b_flags += shlex.split(args.common_flags)
+
+    # Step 3: Classify regressions
+    kdiff_path = nsys_dir / "kernel_diff_all.json"
+    report_path = output_dir / "ab_regression_report.json"
+    if kdiff_path.exists():
+        classify_cmd = [py, str(script_dir / "ab_regression.py"),
+             "--kernel-diff", str(kdiff_path),
+             "--label-a", label_a, "--label-b", label_b,
+             "--top", str(args.top),
+             "-o", str(report_path)]
+        run(classify_cmd, "Step 3: Classify regressions")
+
+    # Step 4: Profile backend B → model_execution.json
+    profile_b_dir = output_dir / "profile_b"
+    model_exec_path = profile_b_dir / "model_execution.json"
+
     profile_cmd = [py, str(script_dir / "profile_serve.py"),
                    model, "--profile-dir", str(profile_b_dir),
                    "--num-prompts", "1",
                    "--input-len", "1024", "--output-len", "1"]
-    # Pass backend B flags and common flags
     if args.config:
         for k, v in {**common_flags_dict, **config_b_flags}.items():
             flag = f"--{k}" if not k.startswith("--") else k
@@ -179,39 +592,62 @@ def main():
             elif not isinstance(v, bool):
                 profile_cmd.extend([flag, str(v)])
     elif args.config_b:
-        # Extract flags from "label: --flag1 val1 --flag2" format
+        import shlex
         parts = args.config_b.split(":", 1)
         if len(parts) == 2:
-            import shlex
             profile_cmd += shlex.split(parts[1].strip())
         if args.common_flags:
-            import shlex
             profile_cmd += shlex.split(args.common_flags)
 
-    run(profile_cmd, "Step 4: Profile B for shapes/dtypes")
+    run(profile_cmd, "Step 4: Profile B (torch.profiler + walk_model)")
 
-    # Run profiler_to_diagram to get per_request_profiles.json
-    if not shapes_path.exists():
-        run([py, str(script_dir / "profiler_to_diagram.py"),
-             "--per-request-dir", str(profile_b_dir),
-             "--out_dir", str(profile_b_dir)],
-            "Step 4b: Extract shapes from traces")
+    if not model_exec_path.exists():
+        req_traces = sorted(profile_b_dir.glob("request_[0-9]*.json"),
+                            key=lambda p: p.stat().st_size, reverse=True)
+        if not req_traces:
+            req_traces = sorted(profile_b_dir.glob("request_[0-9]*.json.gz"),
+                                key=lambda p: p.stat().st_size, reverse=True)
+        if req_traces:
+            run([py, str(script_dir / "profiler_to_diagram.py"),
+                 "--trace-file", str(req_traces[0]),
+                 "--out_dir", str(profile_b_dir)],
+                "Step 4b: Build model_execution.json from trace")
 
-    # Step 5: Classify regressions
-    kdiff_path = nsys_dir / "kernel_diff_all.json"
-    report_path = output_dir / "ab_regression_report.json"
-    if kdiff_path.exists():
-        classify_cmd = [py, str(script_dir / "ab_regression.py"),
-             "--kernel-diff", str(kdiff_path),
-             "--dispatch-dir", str(output_dir),
-             "--label-a", label_a, "--label-b", label_b,
-             "--top", str(args.top),
-             "-o", str(report_path)]
-        if shapes_path.exists():
-            classify_cmd += ["--shapes", str(shapes_path)]
-        run(classify_cmd, "Step 5: Classify regressions")
+    # Step 5: Enrich report with dispatch chains + stride analysis
+    if report_path.exists() and model_exec_path.exists():
+        with open(report_path) as f:
+            report = json.load(f)
 
-    # Step 6: NCU on B-specific kernels only
+        # Look for recorder data (walk_model output)
+        recorder_path = None
+        for candidate in [
+            profile_b_dir / "recorder.json",
+            profile_b_dir / "walk_model.json",
+            profile_b_dir / "invocations.json",
+        ]:
+            if candidate.exists():
+                recorder_path = str(candidate)
+                break
+
+        matched = enrich_report(report, str(model_exec_path), recorder_path)
+        report_path.write_text(json.dumps(report, indent=2))
+        total_regressions = sum(len(w.get("regressions", [])) for w in report.get("workloads", {}).values())
+        print(f"\n  Enriched {matched}/{total_regressions} regressions from model_execution.json")
+
+        # Print enrichment summary
+        for wdata in report.get("workloads", {}).values():
+            for reg in wdata.get("regressions", []):
+                if reg.get("stride_flow"):
+                    kshort = reg.get("kernel", "")[:50]
+                    elim = reg.get("layout_ops_to_eliminate", [])
+                    print(f"    {kshort}")
+                    print(f"      eliminates: {', '.join(elim)}")
+                    flow = reg["stride_flow"]
+                    if len(flow) >= 2:
+                        print(f"      input:  shape={flow[0]['shape']} stride={flow[0]['stride']}")
+                        print(f"      kernel: shape={flow[-1]['shape']} stride={flow[-1]['stride']}")
+
+    # Step 6: NCU on regression kernels
     if args.ncu and report_path.exists():
         with open(report_path) as f:
             report = json.load(f)
@@ -220,22 +656,15 @@ def main():
         if ncu_targets:
             filters = set()
             for name in ncu_targets:
-                s = re.sub(r'^void\s+', '', name)
-                base = re.match(r'([^<(]+)', s)
-                base = base.group(1).strip() if base else s
-                if len(base) > 80:
-                    parts = re.findall(r'[A-Z][a-zA-Z0-9]{4,}', base)
-                    if parts:
-                        filters.add(parts[0])
-                    else:
-                        filters.add(base.split('_')[-1])
-                elif '::' in base:
+                base = _ncu_base(name)
+                if '::' in base:
                     func = base.rsplit('::', 1)[-1]
                     if func:
                         filters.add(func)
                 elif base:
                     filters.add(base)
             kernel_regex = "|".join(sorted(filters))
+
             model = ab_meta.get("model", args.model)
 
             if args.config:
@@ -257,30 +686,11 @@ def main():
             venv = os.environ.get("VIRTUAL_ENV", "")
             venv_python = f"{venv}/bin/python" if venv else py
 
-            print(f"\n  NCU targets: {len(ncu_targets)} B-specific kernels")
+            print(f"\n  NCU targets: {len(ncu_targets)} regression kernels")
             print(f"  Kernel regex: {kernel_regex}")
             print(f"  VIRTUAL_ENV: {venv}")
             print(f"  Python: {venv_python}")
 
-            # Build backend B flags for ncu_profile.py
-            b_flags = []
-            if args.config:
-                for k, v in {**common_flags_dict, **config_b_flags}.items():
-                    flag = f"--{k}" if not k.startswith("--") else k
-                    if isinstance(v, bool) and v:
-                        b_flags.append(flag)
-                    elif not isinstance(v, bool):
-                        #val = "0.25" if flag == "--gpu-memory-utilization" else str(v)
-                        b_flags.extend([flag, str(v)])
-
-            elif args.config_b:
-                import shlex
-                parts = args.config_b.split(":", 1)
-                if len(parts) == 2:
-                    b_flags = shlex.split(parts[1].strip())
-                if args.common_flags:
-                    b_flags += shlex.split(args.common_flags)
-            print(b_flags)
             ncu_profile_script = str(script_dir / "ncu_profile.py")
 
             ncu_t0 = time.time()
@@ -335,6 +745,7 @@ def main():
                 print(f"  NCU {wname} took {wl_elapsed/60:.1f} min")
             ncu_total = time.time() - ncu_t0
             print(f"\n  NCU total: {ncu_total/60:.1f} min")
+
             # Attach NCU metrics to report
             ncu_data = {}
             for wname in workloads:
@@ -349,10 +760,78 @@ def main():
                     for kname, metrics in metrics_by_kernel.items():
                         ncu_summary[f"{wname}/{kname[:80]}"] = metrics
                 report["ncu_metrics"] = ncu_summary
-                report_path.write_text(json.dumps(report, indent=2))
                 print(f"\n  NCU metrics added to report ({len(ncu_summary)} kernel profiles)")
+                for key, m in ncu_summary.items():
+                    comp = m.get("compute_throughput_pct", "?")
+                    mem = m.get("memory_throughput_pct", "?")
+                    occ = m.get("achieved_occupancy_pct", "?")
+                    bn = m.get("bottleneck", "?")
+                    short = key.split("/", 1)[-1][:50]
+                    wl = key.split("/", 1)[0]
+                    print(f"    {wl:>8}/{short:<50}  compute={comp}%  mem={mem}%  occ={occ}%  → {bn}")
+
+                # Build base-name index for fuzzy NCU matching
+                ncu_by_base = {}
+                for key, metrics in ncu_summary.items():
+                    wl, kname = key.split("/", 1)
+                    base = _ncu_base(kname)
+                    ncu_by_base.setdefault(wl, {})[base] = metrics
+
+                def _find_ncu(wname, kernel_full):
+                    kbase = _ncu_base(kernel_full)
+                    wl_bases = ncu_by_base.get(wname, {})
+                    if kbase in wl_bases:
+                        return wl_bases[kbase]
+                    for ncu_base, m in wl_bases.items():
+                        if kbase.startswith(ncu_base) or ncu_base.startswith(kbase):
+                            return m
+                    return None
+
+                # Add action recommendations based on NCU bottleneck
+                for wname, wdata in report.get("workloads", {}).items():
+                    for reg in wdata.get("regressions", []):
+                        kfull = reg.get("kernel_full", "")
+                        metrics = _find_ncu(wname, kfull)
+                        if metrics:
+                            reg["ncu"] = metrics
+                            # Don't overwrite change_signature if stride analysis found it
+                            if reg.get("action") == "change_signature":
+                                continue
+                            bn = metrics.get("bottleneck", "")
+                            if bn == "latency":
+                                reg["action"] = "fuse"
+                            elif bn in ("memory", "compute"):
+                                reg["action"] = "optimize"
+                            reg["recommendation"] = _ncu_recommendation(metrics)
+                        elif reg.get("action", "pending") == "pending":
+                            reg["action"] = "pending"
+
+                report_path.write_text(json.dumps(report, indent=2))
+
+                # Print action summary
+                actions = {}
+                for wdata in report.get("workloads", {}).values():
+                    for reg in wdata.get("regressions", []):
+                        a = reg.get("action", "unknown")
+                        actions[a] = actions.get(a, 0) + 1
+                print(f"\n  Actions: {', '.join(f'{v} {k}' for k, v in sorted(actions.items()))}")
         else:
-            print("\n  No B-specific kernels found — skipping NCU")
+            print("\n  No regression kernels found — skipping NCU")
+
+    # Assign target agents based on final actions
+    if report_path.exists():
+        with open(report_path) as f:
+            report = json.load(f)
+        assign_targets(report)
+        report_path.write_text(json.dumps(report, indent=2))
+        targets = {}
+        for wdata in report.get("workloads", {}).values():
+            for reg in wdata.get("regressions", []):
+                t = reg.get("target", "")
+                if t:
+                    targets[t] = targets.get(t, 0) + 1
+        if targets:
+            print(f"\n  Targets: {', '.join(f'{v} {k}' for k, v in sorted(targets.items()))}")
 
     print(f"\n{'='*60}")
     print(f"  Done! Report → {report_path}")

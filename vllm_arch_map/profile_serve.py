@@ -189,7 +189,11 @@ def main():
         llm.generate([prompt], params)
         llm.stop_profile()
 
-    llm.apply_model(collect_recorder)
+    invocations = llm.apply_model(collect_recorder)[0]
+    if invocations:
+        recorder_path = profile_dir / "recorder.json"
+        recorder_path.write_text(json.dumps(invocations, indent=2))
+        print(f"[profile_serve] Saved {len(invocations)} recorder invocations → {recorder_path}")
 
     traces = sorted(trace_dir.glob("*.json")) + sorted(trace_dir.glob("*.json.gz"))
     print(f"[profile_serve] Found {len(traces)} trace files")
