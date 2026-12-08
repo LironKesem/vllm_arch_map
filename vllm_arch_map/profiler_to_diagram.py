@@ -763,7 +763,7 @@ def process_per_request_traces(per_request_dir, out_dir):
     print(f"  {len(trees)} requests merged into one tree")
 
 
-def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None):
+def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None, trace_file=None):
     if per_request_dir:
         process_per_request_traces(per_request_dir, out_dir)
         return
@@ -771,7 +771,7 @@ def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None):
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     out = out_dir_path / "model_execution.json"
-    trace_path = find_trace(traces_dir)
+    trace_path = Path(trace_file) if trace_file else find_trace(traces_dir)
     if not trace_path:
         print("No trace file found in profiles/")
         raise SystemExit(1)
@@ -829,6 +829,9 @@ if __name__ == "__main__":
     parser.add_argument("--traces-dir", default="samples/traces", help="Traces directory (profiles/ subdir)")
     parser.add_argument("--per-request-dir", default=None,
                         help="Directory of per-request Chrome traces from profile_serve.py")
+    parser.add_argument("--trace-file", default=None,
+                        help="Direct path to a Chrome trace JSON file")
     args = parser.parse_args()
 
-    main(out_dir=args.out_dir, traces_dir=args.traces_dir, per_request_dir=args.per_request_dir)
+    main(out_dir=args.out_dir, traces_dir=args.traces_dir,
+         per_request_dir=args.per_request_dir, trace_file=args.trace_file)
