@@ -11,6 +11,14 @@ spec:
     metadata:
       labels: {app: arch-map-api}
     spec:
+      serviceAccountName: arch-map-api
+      imagePullSecrets:
+        - name: kernel-smith-vllm-arch-map-pull-secret
+      automountServiceAccountToken: false
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
       securityContext:
         runAsNonRoot: false
         seccompProfile: {type: RuntimeDefault}

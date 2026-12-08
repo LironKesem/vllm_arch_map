@@ -1,2 +1,3 @@
 .DS_Store
 *.pt.trace.json
+/agents/vllm_arch_map/deploy/secret.quay.yaml

@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: arch-map-ab-config
-  namespace: vllm-arch-map
+  namespace: kernel-smith
 data:
   ab_config.json: |
     {

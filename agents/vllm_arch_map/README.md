@@ -1,5 +1,8 @@
 ## vLLM Architecture Map — A/B Regression Pipeline
 
+For OpenShift manifests, prerequisites, and cluster dry-run results, see the
+[deployment guide](deploy/README.md).
+
 ### Pipeline Steps
 ```
 1. bench     → A/B benchmark metrics (TTFT, TPOT, throughput)
