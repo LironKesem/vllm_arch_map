@@ -7,11 +7,11 @@ data:
   ab_config.json: |
     {
       "gpu": 0,
-      "model": "nvidia/Qwen3-30B-A3B-NVFP4",
-      "config_a": "cutlass: --linear-backend cutlass",
-      "config_b": "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x ",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "config_a": "flash_attn: --attention-backend FLASH_ATTN",
+      "config_b": "flashinfer: --attention-backend FLASHINFER",
       "common_flags": "--enforce-eager --trust-remote-code --gpu-memory-utilization 0.8",
-      "workload": ["prefill:128,1,2"],
+      "workload": ["prefill:1024,1,50"],
       "ncu": true
     }
 

@@ -79,10 +79,10 @@ def parse_ncu_csv(csv_path):
     for metrics in kernels.values():
         compute = metrics.get("compute_throughput_pct", 0)
         memory = metrics.get("memory_throughput_pct", 0)
-        if memory > compute:
-            metrics["bottleneck"] = "memory"
-        elif max(compute, memory) < 20:
+        if max(compute, memory) < 30:
             metrics["bottleneck"] = "latency"
+        elif memory > compute:
+            metrics["bottleneck"] = "memory"
         else:
             metrics["bottleneck"] = "compute"
     return kernels
@@ -372,6 +372,7 @@ def enrich_report(report, model_exec_path, recorder_path=None):
                         if s.get("op") in VIEW_OPS | COPY_OPS
                     ), 1)
                     reg["action"] = "change_signature"
+
             # TODO: recorder.json has full stride/shape data for every module,
             # but uses PyTorch paths (model.layers.0.mlp) while model_execution.json
             # uses class paths (Qwen3MoeForCausalLM...MoERunner).
@@ -465,6 +466,99 @@ def assign_targets(report):
             suggestion = ACTION_SUGGESTION.get(action)
             if suggestion:
                 reg["suggestion"] = suggestion
+
+
+def _short(name, n=55):
+    return name if len(name) <= n else name[:n - 3] + "..."
+
+
+def _ms(v):
+    if v is None or v == 0:
+        return "—"
+    if v >= 1000:
+        return f"{v/1000:.2f}s"
+    if v >= 1:
+        return f"{v:.1f}ms"
+    return f"{v*1000:.0f}µs"
+
+
+def print_summary(report):
+    label_a = report.get("label_a", "A")
+    label_b = report.get("label_b", "B")
+    hw = report.get("hardware", {})
+
+    print(f"\n{'='*80}")
+    print(f"  A/B Regression Summary")
+    print(f"  {label_a} vs {label_b}")
+    if hw:
+        print(f"  {hw.get('gpu', '')}  SM {hw.get('compute_cap', '')}  {hw.get('sm_count', '')} SMs")
+    print(f"{'='*80}")
+
+    for wname, wdata in report.get("workloads", {}).items():
+        total_a = wdata.get("total_ms_a", 0)
+        total_b = wdata.get("total_ms_b", 0)
+        delta = ((total_b - total_a) / total_a * 100) if total_a > 0 else 0
+        regs = wdata.get("regressions", [])
+
+        sign = "+" if delta >= 0 else ""
+        print(f"\n  ── {wname} ──  {_ms(total_a)} ({label_a}) → {_ms(total_b)} ({label_b})  [{sign}{delta:.1f}%]")
+        print(f"  {len(regs)} regressions\n")
+
+        if not regs:
+            continue
+
+        # Table header
+        la = label_a[:8]
+        lb = label_b[:8]
+        print(f"  {'Kernel':<50}  {la:>8}  {lb:>8}  {'Δ':>8}  {'Action':<18}  {'Bottleneck'}")
+        print(f"  {'─'*50}  {'─'*8}  {'─'*8}  {'─'*8}  {'─'*18}  {'─'*20}")
+
+        for r in regs:
+            name = _short(r.get("kernel", ""), 50)
+            ms_a = _ms(r.get("ms_a", 0))
+            ms_b = _ms(r.get("ms_b", 0))
+            d = f"+{_ms(r.get('delta_ms', 0))}"
+            action = r.get("action", "")
+            ncu = r.get("ncu", {})
+            bn = ncu.get("bottleneck", "")
+            if bn:
+                comp = ncu.get("compute_throughput_pct", 0)
+                mem = ncu.get("memory_throughput_pct", 0)
+                occ = ncu.get("achieved_occupancy_pct", 0)
+                bn_str = f"{bn} c={comp:.0f}% m={mem:.0f}% o={occ:.0f}%"
+            else:
+                bn_str = ""
+            print(f"  {name:<50}  {ms_a:>8}  {ms_b:>8}  {d:>8}  {action:<18}  {bn_str}")
+
+            # Show module + recommendation on next line if present
+            module = r.get("module", "")
+            rec = r.get("recommendation", "")
+            if module:
+                print(f"  {'':>50}  └ {module}")
+            if rec:
+                print(f"  {'':>50}    {rec[:90]}")
+
+    # Action + target totals
+    actions = {}
+    targets = {}
+    for wdata in report.get("workloads", {}).values():
+        for r in wdata.get("regressions", []):
+            a = r.get("action", "")
+            t = r.get("target", "")
+            if a:
+                actions[a] = actions.get(a, 0) + 1
+            if t:
+                targets[t] = targets.get(t, 0) + 1
+
+    if actions:
+        print(f"\n  Actions:  {', '.join(f'{v} {k}' for k, v in sorted(actions.items(), key=lambda x: -x[1]))}")
+    if targets:
+        print(f"  Targets:  {', '.join(f'{v} {k}' for k, v in sorted(targets.items(), key=lambda x: -x[1]))}")
+    print()
+    print("  Bottleneck classification (threshold=30%):")
+    print("    latency  — both compute and memory < 30%. Kernel too small, fuse with neighbors.")
+    print("    memory   — memory ≥ 30% and memory > compute. Optimize coalescing, reduce traffic.")
+    print("    compute  — compute ≥ 30% and compute ≥ memory. Reduce FLOPs, algorithmic changes.")
 
 
 def run(cmd, desc):
@@ -654,16 +748,11 @@ def main():
 
         ncu_targets = report.get("ncu_kernels", [])
         if ncu_targets:
-            filters = set()
-            for name in ncu_targets:
-                base = _ncu_base(name)
-                if '::' in base:
-                    func = base.rsplit('::', 1)[-1]
-                    if func:
-                        filters.add(func)
-                elif base:
-                    filters.add(base)
-            kernel_regex = "|".join(sorted(filters))
+            # TODO: targeted regex doesn't match FlashInfer JIT kernels
+            # in NCU (name mismatch). Using .* catches them but also profiles
+            # ~16 setup kernels. Consider --launch-skip to skip setup, or
+            # discover the NCU-side JIT name and add it to the regex.
+            kernel_regex = ".*"
 
             model = ab_meta.get("model", args.model)
 
@@ -686,8 +775,13 @@ def main():
             venv = os.environ.get("VIRTUAL_ENV", "")
             venv_python = f"{venv}/bin/python" if venv else py
 
+            # Always use 'all' — vLLM V1 (v0.6+/v0.35+) runs GPU kernels
+            # in a child process. Safe on single-process too.
+            ncu_target_procs = "all"
+
             print(f"\n  NCU targets: {len(ncu_targets)} regression kernels")
             print(f"  Kernel regex: {kernel_regex}")
+            print(f"  NCU --target-processes: {ncu_target_procs}")
             print(f"  VIRTUAL_ENV: {venv}")
             print(f"  Python: {venv_python}")
 
@@ -715,10 +809,10 @@ def main():
                     f"LD_LIBRARY_PATH={os.environ.get('LD_LIBRARY_PATH', '')}",
                     ncu_path,
                     "--profile-from-start", "0",
-                    "--target-processes", "application-only",
+                    "--target-processes", ncu_target_procs,
                     "--kernel-name", f"regex:{kernel_regex}",
                     "--launch-skip", "0",
-                    "--launch-count", "10",
+                    "--launch-count", "20",
                     "--set", "full",
                     "-o", str(ncu_out),
                     venv_python, ncu_profile_script, model,
@@ -770,21 +864,26 @@ def main():
                     wl = key.split("/", 1)[0]
                     print(f"    {wl:>8}/{short:<50}  compute={comp}%  mem={mem}%  occ={occ}%  → {bn}")
 
-                # Build base-name index for fuzzy NCU matching
+                # Build full-name and base-name indexes for NCU matching
+                ncu_by_full = {}
                 ncu_by_base = {}
                 for key, metrics in ncu_summary.items():
                     wl, kname = key.split("/", 1)
+                    ncu_by_full.setdefault(wl, {})[kname] = metrics
                     base = _ncu_base(kname)
-                    ncu_by_base.setdefault(wl, {})[base] = metrics
+                    ncu_by_base.setdefault(wl, {}).setdefault(base, metrics)
 
                 def _find_ncu(wname, kernel_full):
+                    # Try full name substring match first
+                    wl_full = ncu_by_full.get(wname, {})
+                    for ncu_name, m in wl_full.items():
+                        if kernel_full in ncu_name or ncu_name in kernel_full:
+                            return m
+                    # Fall back to exact base-name match only
                     kbase = _ncu_base(kernel_full)
                     wl_bases = ncu_by_base.get(wname, {})
                     if kbase in wl_bases:
                         return wl_bases[kbase]
-                    for ncu_base, m in wl_bases.items():
-                        if kbase.startswith(ncu_base) or ncu_base.startswith(kbase):
-                            return m
                     return None
 
                 # Add action recommendations based on NCU bottleneck
@@ -833,9 +932,13 @@ def main():
         if targets:
             print(f"\n  Targets: {', '.join(f'{v} {k}' for k, v in sorted(targets.items()))}")
 
-    print(f"\n{'='*60}")
-    print(f"  Done! Report → {report_path}")
-    print(f"{'='*60}")
+    # Print readable summary
+    if report_path.exists():
+        with open(report_path) as f:
+            report = json.load(f)
+        print_summary(report)
+
+    print(f"\n  Report → {report_path}")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ Wrap with ncu:
 PYTHON_PATH=$(which python)
 systemd-run --user --scope -p MemoryMax=80G \
   /usr/local/cuda/bin/ncu \
-    --profile-from-start 0 --target-processes application-only \
+    --profile-from-start 0 --target-processes all \
     --kernel-name "regex:flash_fwd_splitkv|elementwise_kernel" \
     --set full --nvtx -f \
     -o ~/lkesem/vllm_arch_map/traces/ab/ncu_fa_prefill \

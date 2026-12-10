@@ -44,23 +44,37 @@ def start_server(server_cmd):
     return proc
 
 
-def start_server_nsys(server_cmd, nsys_output):
+def start_server_nsys(server_cmd, nsys_output, session_name="vllm_nsys"):
     nsys_cmd = ["nsys", "profile",
                 "--pytorch=autograd-nvtx",
                 "-o", str(nsys_output),
                 "--trace", "cuda,nvtx",
                 "--cuda-graph-trace=node",
                 "--sample=none",
-                "--force-overwrite=true"]
+                "--force-overwrite=true",
+                f"--session-new={session_name}",
+                "--start-later=true"]
     full_cmd = nsys_cmd + server_cmd
+    env = os.environ.copy()
+    env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     proc = subprocess.Popen(
         full_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        env=os.environ.copy(),
+        env=env,
         preexec_fn=os.setsid,
     )
     return proc
+
+
+def nsys_start_capture(session_name="vllm_nsys"):
+    subprocess.run(["nsys", "start", f"--session={session_name}"],
+                    capture_output=True, timeout=10)
+
+
+def nsys_stop_capture(session_name="vllm_nsys"):
+    subprocess.run(["nsys", "stop", f"--session={session_name}"],
+                    capture_output=True, timeout=10)
 
 
 def wait_ready(proc, timeout=SERVER_STARTUP_TIMEOUT):

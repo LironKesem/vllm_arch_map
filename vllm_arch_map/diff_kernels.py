@@ -102,7 +102,11 @@ def detect_workload_segments(sqlite_path, gap_sec=3, skip_warmup=True):
 def load_kernels(sqlite_path: str, time_range=None) -> list[KernelStats]:
     conn = sqlite3.connect(sqlite_path)
 
-    table = _find_table(conn, ["KERNEL"])
+    table = _find_table(conn, ["CUPTI_ACTIVITY_KIND_KERNEL", "ACTIVITY_KIND_KERNEL"])
+    if not table:
+        table = _find_table(conn, ["KERNEL"])
+        if table and "ENUM" in table.upper():
+            table = None
     if not table:
         tables = [
             row[0] for row in

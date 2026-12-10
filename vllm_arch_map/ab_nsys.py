@@ -36,6 +36,7 @@ from utils import (
     DEFAULT_PORT, DEFAULT_WORKLOADS,
     build_server_cmd, start_server_nsys, wait_ready, kill_server,
     build_bench_cmd, load_ab_config,
+    nsys_start_capture, nsys_stop_capture,
 )
 
 
@@ -59,17 +60,19 @@ def run_workload(model, common_flags, config_flags, workload_name, workload,
     nsys_dir = output_dir / "nsys"
     nsys_dir.mkdir(parents=True, exist_ok=True)
     nsys_output = nsys_dir / f"{label}_{workload_name}"
+    session = f"vllm_{label}_{workload_name}"
 
     print(f"\n  [{label}/{workload_name}] input={workload['input-len']} "
           f"output={workload['output-len']} prompts={workload['num-prompts']}")
 
-    proc = start_server_nsys(server_cmd, nsys_output)
+    proc = start_server_nsys(server_cmd, nsys_output, session_name=session)
     try:
         print(f"  [{label}/{workload_name}] Waiting for server...")
         wait_ready(proc)
         if proc.poll() is not None:
             print(f"  ERROR [{label}/{workload_name}] Server died before bench (rc={proc.returncode})")
             return None
+        nsys_start_capture(session)
         print(f"  [{label}/{workload_name}] Server ready, running bench...")
         bench_cmd = build_bench_cmd(model, workload, port)
         result = subprocess.run(bench_cmd, capture_output=True, text=True, timeout=1800)
@@ -79,6 +82,7 @@ def run_workload(model, common_flags, config_flags, workload_name, workload,
                 print(f"    {line}")
         else:
             print(f"  [{label}/{workload_name}] Bench done.")
+        nsys_stop_capture(session)
     finally:
         print(f"  [{label}/{workload_name}] Stopping server (nsys finalizing)...")
         kill_server(proc)
