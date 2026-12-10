@@ -10,7 +10,7 @@ data:
       "model": "Qwen/Qwen2.5-7B-Instruct",
       "config_a": "flash_attn: --attention-backend FLASH_ATTN",
       "config_b": "flashinfer: --attention-backend FLASHINFER",
-      "common_flags": "--enforce-eager --trust-remote-code --gpu-memory-utilization 0.8",
+      "common_flags": "--enforce-eager --trust-remote-code --gpu-memory-utilization 0.8 --max-model-len 2048",
       "workload": ["prefill:1024,1,50"],
       "ncu": true
     }
