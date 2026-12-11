@@ -9,6 +9,18 @@ namespace allows the privileged Pod Security standard because `SYS_ADMIN`
 exceeds baseline; the SCC supplies the narrower admission restrictions.
 The application does not mount a Kubernetes API token.
 
+> **Security notes:**
+>
+> - **No authentication** — the Route exposes the API without auth. Anyone
+>   with the URL can submit GPU jobs. Do not deploy on shared clusters
+>   without adding authentication (e.g. OAuth proxy or network policy).
+> - **No TLS** — the Route serves plaintext HTTP. Add `tls.termination: edge`
+>   for production use.
+> - **Elevated privileges** — the container runs as UID 0 with `SYS_ADMIN`.
+>   This is intentionally required by Nsight Compute (NCU) for GPU kernel
+>   profiling. The dedicated SCC restricts this to the `arch-map-api` service
+>   account only.
+
 Before deploying:
 
 - Set `data.API_IMAGE` in `configmap.yaml` to a published image accessible to
@@ -29,70 +41,108 @@ Before deploying:
 From the repository root, the deployment command is:
 
 ```bash
-oc --kubeconfig="$HOME/.kube/config.ryan" apply -k agents/vllm_arch_map/deploy/
+oc apply -k agents/vllm_arch_map/deploy/
 ```
 
 `AB_CONFIG` is mounted read-only from a ConfigMap. Change defaults through the
 ConfigMap; the API's `POST /config` endpoint cannot write this mount. Job outputs
-use `emptyDir` and are lost when the Pod is replaced. The Route exposes an API
-without built-in authentication or TLS in this bundle.
+use `emptyDir` and are lost when the Pod is replaced.
 
-## Dry-run validation: December 8, 2026
+## Operations playbook
 
-Validated against OpenShift **4.21.18** using `$HOME/.kube/config.ryan`.
-No cluster resources or permission grants were created or changed.
+### Build & push image (only when Python code changes)
 
-| Check | Result |
-|---|---|
-| Kustomize rendering and embedded benchmark JSON | Passed |
-| Consistent namespaces and RoleBinding service-account references | Passed |
-| Strict server-side validation | Passed for all 10 non-Secret resources in the updated 11-resource bundle, with namespace substitution described below |
-| Quay pull Secret | Locally parsed and reference checked; real credential data was excluded from cluster dry runs |
-| Pod template server-side dry run | Passed as the invoking user, using an existing service account |
-| Dedicated service account admission through the new SCC | Requires installation; cannot be established by this dry run |
-| GPU scheduling prerequisites | GPU resources present; missing toleration fixed |
-| Authenticated image lookup | Passed for `quay.io/kernel-smith/agent/vllm-arch-map/vllm-arch-map:latest` using the supplied Quay credentials; platform `linux/amd64`, digest `sha256:b46ea8a01dedb8590fb6af34c708f4355d8625848288561ec4bede334feca048` |
-| Default workload compatibility | Cluster GPUs are NVIDIA L4/L40S; replace the Blackwell-specific backend/model example or use compatible hardware |
-
-The original bundle referenced two nonexistent namespaces: `kernel-smith` and
-`vllm-arch-map`. All resources now target `kernel-smith`, and Kustomize enforces
-the namespace consistently. The original default service account was not
-allowed by any SCC capable of admitting the Pod; the bundle now includes a
-dedicated service account, SCC, Role, and RoleBinding.
-
-Because `kernel-smith` does not exist, a single `apply --dry-run=server -k ...`
-cannot validate its namespaced resources: dry-running the Namespace does not
-persist it for subsequent requests. Validation therefore submitted the Namespace
-separately, then submitted temporary rendered copies of the remaining resources
-in the existing `default` namespace. RoleBinding subject namespaces were adjusted
-in those temporary copies. Repository manifests still target `kernel-smith`.
-
-The Pod check substituted the existing `default` service account because the
-new account was also not persisted. Its subject review returned `ALLOWED BY:
-<none>` for that existing account, demonstrating why a successful Pod dry run
-under the invoking user's privileges does not establish controller admission.
-The new SCC and RBAC passed API validation individually; their combined admission
-behavior must be checked after installation in the target namespace.
-
-The supplied Quay credentials were used only for read-only registry lookups.
-Automatic approval review rejected submitting the real Secret to the cluster
-even in a dry run, because authorization covered Quay access. The repeated
-cluster dry run excludes the Secret entirely; local checks confirm its type,
-decoded Docker configuration, namespace, and Deployment reference. No registry
-credentials were installed on the cluster.
-
-Once the namespace and security resources actually exist, validation can use:
+The Containerfile clones from GitHub at build time, so push code changes first.
 
 ```bash
-oc --kubeconfig="$HOME/.kube/config.ryan" apply \
-  --dry-run=server --validate=strict -k agents/vllm_arch_map/deploy/
-oc --kubeconfig="$HOME/.kube/config.ryan" get deployment arch-map-api \
-  -n kernel-smith -o json | \
-  oc --kubeconfig="$HOME/.kube/config.ryan" adm policy scc-subject-review \
-    -n kernel-smith -z arch-map-api -f -
+git add -A && git commit -m "your message" && git push
+
+cd agents/vllm_arch_map
+podman build -f Containerfile.nvidia -t quay.io/kernel-smith/agent/vllm-arch-map/vllm-arch-map:latest .
+podman login quay.io
+podman push quay.io/kernel-smith/agent/vllm-arch-map/vllm-arch-map:latest
 ```
 
-A dry run does not pull the image, start the API, schedule a GPU, test profiling
-permissions on the host driver, or execute a benchmark. Registry access is now
-verified, but the hardware finding and service-account admission checks above
-prevent claiming this bundle is ready to run on the tested cluster unchanged.
+### Deploy
+
+```bash
+oc apply -k agents/vllm_arch_map/deploy/
+oc rollout status deployment/arch-map-api -n kernel-smith --timeout=15m
+```
+
+### Verify health
+
+```bash
+curl -s http://$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')/health | python3 -m json.tool
+```
+
+Confirm `python_exists: true` and `script_exists: true`.
+
+### Pause DCGM (required for NCU profiling)
+
+DCGM holds the GPU profiling hardware and blocks NCU. Pause it on the node
+running your pod before submitting a job with `"ncu": true`.
+
+```bash
+# Find your pod's node
+oc get pod -n kernel-smith -l app=arch-map-api -o wide
+
+# Find the DCGM pod on that same node
+oc get pods -n nvidia-gpu-operator -l app=nvidia-dcgm -o wide
+
+# Pause profiling on the matching DCGM pod
+oc exec -n nvidia-gpu-operator <dcgm-pod-on-your-node> -- dcgmi profile --pause
+```
+
+### Submit a job
+
+```bash
+HOST=$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')
+
+curl -s -X POST http://$HOST/jobs/ab-regression \
+  -H 'Content-Type: application/json' \
+  -d '{}' | python3 -m json.tool
+```
+
+### Monitor
+
+```bash
+# Check job status
+curl -s http://$HOST/jobs/<job_id> | python3 -m json.tool
+
+# Tail logs live from the pod
+oc exec -n kernel-smith deployment/arch-map-api -- tail -f /work/out/<job_id>/runner.log
+
+# Or via API (last 20 lines)
+curl -s "http://$HOST/jobs/<job_id>/logs?tail=20"
+```
+
+### Update config (no rebuild needed)
+
+`ab-config.yaml` and `configmap.yaml` are applied at deploy time, not baked
+into the image. Edit them locally, then:
+
+```bash
+oc apply -f agents/vllm_arch_map/deploy/ab-config.yaml
+oc apply -f agents/vllm_arch_map/deploy/configmap.yaml
+oc rollout restart deployment/arch-map-api -n kernel-smith
+```
+
+### Tear down
+
+```bash
+# Resume DCGM profiling first
+oc exec -n nvidia-gpu-operator <dcgm-pod> -- dcgmi profile --resume
+
+# Delete all resources
+oc delete -k agents/vllm_arch_map/deploy/
+```
+
+### Notes
+
+- Use `http://` not `https://` — the route has no TLS configured.
+- Job outputs are on `emptyDir` — they are lost when the pod is replaced.
+- The image uses `imagePullPolicy: Always`, so a rollout restart pulls the
+  latest tag.
+- DCGM pause only lasts until the DCGM pod restarts — if the node reboots,
+  pause again.
